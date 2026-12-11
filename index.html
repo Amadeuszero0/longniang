@@ -4871,7 +4871,7 @@ function renderProjects(list, attnIds, q) {
     head.innerHTML = FOLDER_SVG;
     const name = document.createElement("span");
     name.className = "pname";
-    name.textContent = p.cwd.split(/[\\/]/).pop() || p.cwd;
+    name.textContent = p.name || p.cwd.split(/[\\/]/).pop() || p.cwd;
     const meta = document.createElement("span");
     meta.className = "pmeta";
     // 徽标：待审批 > 运行 > 会话数
@@ -7122,8 +7122,9 @@ function newSession() {
     box.appendChild(row);
   };
   for (const dir of dirs) {
-    addRow(dir.split(/[\\/]/).pop() || dir, dir, () => openDraftSession(dir));
+    addRow(app.projects.find(p=>p.cwd===dir)?.name || dir.split(/[\\/]/).pop() || dir, dir, () => openDraftSession(dir));
   }
+  if (!app.projects.some(p=>p.remoteCreation)) {
   addRow(t("dir.default"), t("dir.default_sub"), () => openDraftSession(undefined));
   addRow(t("dir.other"), t("dir.other_sub"), () => {
     $("dirsheet").classList.remove("open");
@@ -7131,6 +7132,7 @@ function newSession() {
     if (cwd === null) return;
     openDraftSession(cwd.trim() || undefined);
   });
+  }
   $("dirsheet").classList.add("open");
 }
 
