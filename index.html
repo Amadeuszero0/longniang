@@ -2423,6 +2423,12 @@ function injectAgent(method, params) {
   return params;
 }
 
+function boundedConnectionStep(operation, ms, message) {
+  let timer;
+  return Promise.race([operation,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error(message)),ms);})])
+    .finally(()=>clearTimeout(timer));
+}
+
 class Session {
   constructor(daemonInfo) {
     this.info = daemonInfo;
@@ -2442,6 +2448,7 @@ class Session {
     this.onStatus = () => {};   // (patch) 链路状态增量：{link?, daemon?, lastSeen?}
     this.onReady = () => {};    // 每次（重）鉴权成功后回调，供上层重拉/重watch
     this.onAuthFail = () => {};  // 令牌被撤销/失效（403）：终态回调，上层停重连并引导重配对
+    this.onConnectionError = () => {};
     this.awaitingAuth = false;  // 本次连接的鉴权尚未确认前，不信中继乐观的 online（防"标绿却连不上"）
     this.needsReauth = false;   // 后台鉴权超时时置位，回前台由 ensureAlive 强制重连重鉴权
     this.daemonWasOffline = false; // 见过 online:false：下一次 online:true 意味着 daemon 侧会话已重置
@@ -2485,18 +2492,18 @@ class Session {
     this.recvChain = Promise.resolve();
     if (stale) try { stale.close(); } catch {}
     try {
-      const { key, ephPubRaw } = await deriveKey(this.info);
+      const { key, ephPubRaw } = await boundedConnectionStep(deriveKey(this.info),12000,'手机加密初始化超时，请关闭页面后重新打开');
       if (this.connEpoch !== epoch) return; // 已被更新的尝试顶掉
       this.key = key;
       this.ephPubRaw = ephPubRaw;
       this.firstFrame = true;
       const ws = new WebSocket(`${this.info.relay.replace(/\/$/, "")}/v1/client/${this.info.id}`);
       this.ws = ws;
-      await new Promise((ok, bad) => {
+      await boundedConnectionStep(new Promise((ok, bad) => {
         ws.onopen = ok;
         ws.onerror = () => bad(new Error(t("err.norelay")));
         ws.onclose = () => bad(new Error(t("err.norelay")));
-      });
+      }),12000,'手机连接中继超时：请切换 Wi-Fi / 移动数据，或检查手机代理是否可访问 relay.wokey.ai');
       if (this.connEpoch !== epoch) { try { ws.close(); } catch {} return; }
       ws.onmessage = (e) => { if (this.connEpoch === epoch) this.onFrame(JSON.parse(e.data)); };
       ws.onclose = () => { if (this.connEpoch === epoch) this.#onClose(); };
@@ -2551,6 +2558,10 @@ class Session {
       this.#maybeUpgradeRtc(auth); // 中继就绪后台尝试直连升级：成败都不影响主路径
     } catch (err) {
       if (this.connEpoch !== epoch) return; // 过期尝试的失败静默丢弃，不再触发重连
+      const failed=this.ws;
+      if(failed){failed.onclose=null;failed.onmessage=null;failed.onerror=null;try{failed.close();}catch{}}
+      this.onConnectionError(err);
+      this.#onClose(); // Initial connection failures must retry just like established ones.
       throw err;
     }
   }
@@ -8815,6 +8826,7 @@ function startSession(info) {
     }
   };
   session.onNotify = handleNotify;
+  session.onConnectionError = err => showBanner(t('banner.conn_fail',err.message));
   // 观众的 403 不是"设备被移除"：进入"围观已结束"终态，不动 czr-daemons
   session.onAuthFail = (err) => {
     if (info.viewer) showViewerEnded();
