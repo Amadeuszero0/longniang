@@ -1420,10 +1420,18 @@ const I18N = {
     "status.waitingnetwork": "等待手机网络恢复…",
     "status.verifyingpc": "正在验证电脑连接…",
     "banner.retry_relay": "{0}。正在自动重试，点此立即重试",
-    "status.pcoffline": "电脑离线",
+    "status.pcoffline": "中继已连，等待电脑响应…",
+    "diag.retry": "最近连接记录 · v5",
+    "diag.slow": "首次连接较慢，已补试",
+    "diag.recovered": "已通过电脑验证",
+    "diag.lost": "中继连接中断",
+    "diag.stale": "中继心跳超时",
+    "diag.network": "手机网络中断",
+    "diag.auth": "电脑验证暂未响应",
+    "diag.retry_tip": "手机多次连不上中继。试试切换 Wi-Fi 和移动数据，点此立即重试",
     "status.codexrestart": "ChatGPT 重启中",
     "status.connected": "已连接",
-    "input.offline": "电脑离线，恢复后才能发送",
+    "input.offline": "连接恢复后可发送",
     "err.nowebcrypto": "此浏览器不支持 WebCrypto（需 HTTPS 环境与较新内核）",
     "err.keyagree": "密钥协商失败",
     "err.norelay": "无法连接中继",
@@ -1822,7 +1830,15 @@ const I18N = {
     "status.waitingnetwork": "Waiting for phone network…",
     "status.verifyingpc": "Verifying computer connection…",
     "banner.retry_relay": "{0}. Retrying automatically. Tap to retry now.",
-    "status.pcoffline": "Computer offline",
+    "status.pcoffline": "Relay connected, waiting for computer…",
+    "diag.retry": "Recent connections · v5",
+    "diag.slow": "Slow first connection, trying again",
+    "diag.recovered": "Computer authenticated",
+    "diag.lost": "Relay disconnected",
+    "diag.stale": "Relay heartbeat timed out",
+    "diag.network": "Phone offline",
+    "diag.auth": "Computer authentication did not respond",
+    "diag.retry_tip": "Cannot reach relay. Try switching between Wi-Fi and mobile data. Tap to retry now.",
     "status.codexrestart": "ChatGPT restarting",
     "status.connected": "Connected",
     "input.offline": "Computer offline — you can send once it's back",
@@ -2353,10 +2369,7 @@ async function deriveKey(daemonInfo) {
 }
 
 // 连接管理：自动重连（指数退避）+ 重鉴权，断线对上层透明。
-// 活性分层：前台每 25s 发 relay 层心跳（边缘自动应答，不进 DO 不出 daemon），
-// 上一拍没回即判僵尸重建——iOS 切网/锁屏后 socket 常死而 readyState 仍是 OPEN，
-// onclose 可能几分钟不来，不能等它。旧 relay 不认识 hb 会静默忽略，
-// 因此收到过第一个 pong 才启用僵尸判定（能力探测，两种 relay 形态平滑升级）。
+// 前台每 15s 探测中继，5s 无响应则重建。第三方旧中继须先确认支持 hb。
 const HB_FRAME = '{"t":"hb"}'; // 与 relay 边缘自动应答的匹配串逐字一致，不能重排/加空格
 const PING_MS = 25000;
 const WATCH_LEASE_MS = 60000;
@@ -2440,6 +2453,54 @@ function boundedConnectionStep(operation, ms, message) {
 }
 
 const RECONNECT_DELAYS_MS = [400, 1000, 2000, 4000, 8000];
+const RELAY_PING_MS = 15000;
+
+// A slow first TLS/WS handshake gets one extra chance on the same endpoint.
+// Only the winner reaches auth. Close every other socket, including on cancellation.
+function dialRelay(url, timeout, onSlow) {
+  const sockets = new Set();
+  let deadline, backup, cancel;
+  const promise = new Promise((resolve, reject) => {
+    let done = false;
+    function finish(winner, error) {
+      if (done) return;
+      done = true;
+      clearTimeout(deadline);
+      clearTimeout(backup);
+      for (const socket of sockets) {
+        socket.onopen = socket.onerror = socket.onclose = null;
+        if (socket !== winner) try { socket.close(); } catch {}
+      }
+      sockets.clear();
+      if (winner) resolve(winner);
+      else reject(error);
+    }
+    function dial() {
+      if (done) return;
+      let socket;
+      try { socket = new WebSocket(url); }
+      catch { if (!sockets.size) finish(null, new Error(t("err.norelay"))); return; }
+      sockets.add(socket);
+      socket.onopen = () => finish(socket);
+      socket.onerror = socket.onclose = () => {
+        if (!sockets.delete(socket)) return;
+        socket.onopen = socket.onerror = socket.onclose = null;
+        try { socket.close(); } catch {}
+        if (!sockets.size) finish(null, new Error(t("err.norelay")));
+      };
+    }
+    cancel = () => finish(null, new Error(t("err.disconnected")));
+    deadline = setTimeout(() => finish(null, new Error(t("err.relaytimeout"))), timeout);
+    if (onSlow) backup = setTimeout(() => {
+      if (!done && document.visibilityState === "visible" && navigator.onLine !== false) {
+        onSlow();
+        dial();
+      }
+    }, 2800);
+    dial();
+  });
+  return { promise, cancel };
+}
 
 class Session {
   constructor(daemonInfo) {
@@ -2452,6 +2513,11 @@ class Session {
     this.reconnectAttempt = 0;
     this.reconnectTimer = null;
     this.connecting = false;
+    this.dial = null;
+    this.backupUsed = false;
+    this.recent = [];
+    this.verifyTimer = null;
+    this.pingSerial = 0;
     this.connEpoch = 0;         // 连接代次：过期尝试的回调/失败一律作废，防新旧 socket 互踩
     this.hbSupported = false;   // relay 是否应答 hb（收到首个 pong 后置真）
     this.lastPong = 0;
@@ -2489,6 +2555,13 @@ class Session {
     await this.#openAndAuth();
   }
 
+  #record(key) {
+    // Local to this tab. Never record URLs, credentials or message content.
+    const now = new Date().toTimeString().slice(0, 8);
+    this.recent.unshift({ now, key });
+    this.recent.length = Math.min(this.recent.length, 5);
+  }
+
   async #openAndAuth() {
     if (this.closedByUser || this.dead || this.connecting) return;
     if (navigator.onLine === false) {
@@ -2504,6 +2577,7 @@ class Session {
     this.ws = null;
     this.daemonWasOffline = false; // 新连接会收到全新的 status 基线
     this.daemonEpoch = undefined;
+    this.lastPong = 0;
     // 序号与收发链在领号后立刻重置：晚重置会让 deriveKey 期间发起的 send 挂上旧链，
     // 若旧链在 firstFrame=true 之后才排到，就会把一次性握手字段消费在废帧上
     this.sendSeq = 0;
@@ -2513,20 +2587,25 @@ class Session {
     if (stale) try { stale.close(); } catch {}
     try {
       const { key, ephPubRaw } = await boundedConnectionStep(deriveKey(this.info), 12000, t("err.keytimeout"));
-      if (this.connEpoch !== epoch) return; // 已被更新的尝试顶掉
+      if (this.connEpoch !== epoch || this.closedByUser) return;
       this.key = key;
       this.ephPubRaw = ephPubRaw;
       this.firstFrame = true;
-      const ws = new WebSocket(`${this.info.relay.replace(/\/$/, "")}/v1/client/${this.info.id}`);
+      this.dial = dialRelay(`${this.info.relay.replace(/\/$/, "")}/v1/client/${this.info.id}`,
+        this.reconnectAttempt < 3 ? 7000 : 12000,
+        !this.backupUsed ? () => { this.backupUsed = true; this.#record("diag.slow"); } : null);
+      const ws = await this.dial.promise;
+      if (this.connEpoch !== epoch || this.closedByUser) { try { ws.close(); } catch {} return; }
+      this.dial = null;
       this.ws = ws;
-      await boundedConnectionStep(new Promise((ok, bad) => {
-        ws.onopen = ok;
-        ws.onerror = () => bad(new Error(t("err.norelay")));
-        ws.onclose = () => bad(new Error(t("err.norelay")));
-      }), this.reconnectAttempt < 3 ? 7000 : 12000, t("err.relaytimeout"));
-      if (this.connEpoch !== epoch) { try { ws.close(); } catch {} return; }
       ws.onmessage = (e) => { if (this.connEpoch === epoch) this.onFrame(JSON.parse(e.data)); };
       ws.onclose = () => { if (this.connEpoch === epoch) this.#onClose(); };
+      ws.onerror = () => {
+        if (this.connEpoch !== epoch) return;
+        ws.onmessage = ws.onclose = ws.onerror = null;
+        try { ws.close(); } catch {}
+        this.#onClose();
+      };
       this.onStatus({ link: "ok", daemon: null });
       // 首次用配对码，之后一律用设备令牌；带上本端协议版本
       const authParams = this.info.fromPair
@@ -2553,6 +2632,7 @@ class Session {
         // 手机↔中继是通的，但电脑没在超时内应答鉴权——最常见是电脑断网/睡眠，中继还没
         // 察觉它掉线仍报 online。别沿用这份乐观状态标绿：明确标"电脑离线"，退避重试等它恢复。
         // awaitingAuth 保持 true：等待期间若中继又发来乐观 online，仍按"未知"处理不标绿。
+        this.#record("diag.auth");
         this.onStatus({ link: "ok", daemon: false, engine: null });
         this.#retryAuth();
         return;
@@ -2569,7 +2649,10 @@ class Session {
         setTimeout(() => showBanner(t("banner.remoteupdated"), () => location.reload()), 0);
       }
       this.reconnectAttempt = 0;
+      this.backupUsed = false;
+      this.#record("diag.recovered");
       this.startPing();
+      if (this.connEpoch !== epoch) return;
       // 鉴权确认电脑可用——此后才允许标绿；清掉后台重鉴权标记
       this.awaitingAuth = false;
       this.needsReauth = false;
@@ -2583,20 +2666,25 @@ class Session {
       if(failed){failed.onclose=null;failed.onmessage=null;failed.onerror=null;try{failed.close();}catch{}}
       this.#onClose(err);
     } finally {
-      this.connecting = false;
+      if (this.connEpoch === epoch) this.connecting = false;
     }
   }
 
   #onClose(error) {
+    this.connecting = false;
+    this.dial = null;
+    this.ws = null;
     this.stopPing();
     this.stopWatchRenewal();
     for (const [, p] of this.pendingRequests) p.reject(new Error(t("err.disconnected")));
     this.pendingRequests.clear();
     if (this.closedByUser || this.dead) return; // 令牌终态：主动 close 触发的 onclose 不再排重连
     this.connEpoch += 1; // 让尚未完成的鉴权回调失效。
+    const reason = ["err.norelay", "err.relaytimeout", "err.keytimeout"].find(k => t(k) === error?.message);
+    this.#record(reason || "diag.lost");
     this.onStatus({ link: "down", daemon: null });
     this.#scheduleReconnect();
-    if (error && this.reconnectAttempt >= 2) this.onRelayRetry(error);
+    if (reason && this.reconnectAttempt >= 2 && !this.rtc?.ready) this.onRelayRetry(error, reason);
   }
 
   // 鉴权超时/失败（非 403，且手机↔中继仍正常）：电脑暂不可达，退避重连重鉴权，
@@ -2623,40 +2711,68 @@ class Session {
     this.stopPing();
     if (this.closedByUser || this.dead || document.visibilityState !== "visible") return;
     if (this.ws?.readyState !== WebSocket.OPEN) return;
-    this.#sendHb(); // 立即发一拍：既是能力探测也刷新 lastPong 基线
+    this.#sendHb();
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
     this.pingTimer = setInterval(() => {
-      if (this.ws?.readyState !== WebSocket.OPEN) return;
-      if (this.hbSupported && this.lastPong < this.lastPingAt) {
-        this.#rebuild(); // 上一拍没回：readyState 说 OPEN 也不信
-        return;
-      }
+      if (this.ws?.readyState !== WebSocket.OPEN) { this.#rebuild(); return; }
       this.#sendHb();
-    }, PING_MS);
+    }, RELAY_PING_MS);
   }
 
   stopPing() {
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = null;
+    clearTimeout(this.verifyTimer);
+    this.verifyTimer = null;
   }
 
   #sendHb() {
+    const ws = this.ws;
+    const serial = ++this.pingSerial;
     this.lastPingAt = Date.now();
-    try { this.ws.send(HB_FRAME); } catch { this.#rebuild(); }
+    try { ws.send(HB_FRAME); } catch { this.#rebuild(); return; }
+    if (!this.hbSupported && !/^wss:\/\/relay\.wokey\.ai\/?$/i.test(this.info.relay)) return;
+    clearTimeout(this.verifyTimer);
+    this.verifyTimer = setTimeout(() => {
+      if (this.ws !== ws || serial !== this.pingSerial || document.visibilityState !== "visible") return;
+      this.#record("diag.stale");
+      this.#rebuild();
+    }, HB_VERIFY_MS);
   }
 
-  // 僵尸连接强制重建：摘掉旧 socket 的回调避免二次触发，立刻重开
-  #rebuild() {
-    if (this.closedByUser || this.dead || this.connecting) return;
+  #discardRelay() {
+    this.connEpoch++;
+    this.connecting = false;
+    this.dial?.cancel();
+    this.dial = null;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     const ws = this.ws;
-    if (ws) { ws.onclose = null; ws.onmessage = null; try { ws.close(); } catch {} }
+    if (ws) { ws.onclose = ws.onmessage = ws.onerror = null; try { ws.close(); } catch {} }
     this.ws = null;
     this.stopPing();
     this.stopWatchRenewal();
     for (const [, p] of this.pendingRequests) p.reject(new Error(t("err.disconnected")));
     this.pendingRequests.clear();
-    this.onStatus({ link: "connecting" });
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = null;
+  }
+
+  offline() {
+    if (this.closedByUser || this.dead) return;
+    this.#discardRelay();
+    this.#record("diag.network");
+    this.onStatus({ link: "down", daemon: null });
+  }
+
+  close() {
+    this.closedByUser = true;
+    this.#discardRelay();
+    this.closeRtc();
+  }
+
+  #rebuild() {
+    if (this.closedByUser || this.dead) return;
+    this.#discardRelay();
+    this.onStatus({ link: "connecting", daemon: null });
     this.reconnectAttempt = 0;
     this.#openAndAuth().catch(() => this.#onClose());
   }
@@ -2674,7 +2790,7 @@ class Session {
     }
     // 后台鉴权超时留下的欠账：socket 看着还 OPEN 但从未鉴权成功，单纯 ping 没用，
     // 必须重建以重新握手+重鉴权（否则回前台会卡在"电脑离线"）。
-    if (this.needsReauth) {
+    if (this.needsReauth || this.daemonWasOffline) {
       this.needsReauth = false;
       this.#rebuild();
       return;
@@ -2684,20 +2800,11 @@ class Session {
       this.reconnectTimer = null;
     }
     if (this.ws?.readyState === WebSocket.OPEN) {
-      this.startPing(); // 重启前台心跳（切后台时停了）
-      if (this.hbSupported) {
-        const sentAt = Date.now();
-        const ws = this.ws;
-        try { ws.send(HB_FRAME); } catch { this.#rebuild(); return; }
-        setTimeout(() => {
-          // 只裁决当时探测的那条连接；期间已重建/切后台则不动（避免误杀新连接、后台重连）
-          if (this.closedByUser || this.ws !== ws) return;
-          if (document.visibilityState !== "visible") return;
-          if (ws.readyState === WebSocket.OPEN && this.lastPong < sentAt) this.#rebuild();
-        }, HB_VERIFY_MS);
-      }
+      if (!this.verifyTimer) this.startPing();
       return;
     }
+    // A network switch can leave the previous socket CLOSING for many seconds.
+    if (this.ws) { this.#rebuild(); return; }
     this.reconnectAttempt = 0;
     this.#openAndAuth().catch(() => this.#onClose());
   }
@@ -2706,6 +2813,8 @@ class Session {
     if (frame.t === "hb") {
       this.hbSupported = true;
       this.lastPong = Date.now();
+      clearTimeout(this.verifyTimer);
+      this.verifyTimer = null;
       return;
     }
     if (frame.t === "status") {
@@ -2716,11 +2825,11 @@ class Session {
       const epochChanged = frame.online && frame.epoch !== undefined
         && this.daemonEpoch !== undefined && frame.epoch !== this.daemonEpoch;
       if (frame.epoch !== undefined) this.daemonEpoch = frame.epoch;
-      if (frame.online && (this.daemonWasOffline || epochChanged) && !this.awaitingAuth) {
+      if (frame.online && (this.daemonWasOffline || epochChanged)) {
         // 电脑端掉线重连后 daemon 侧连接态已重置（E2E 会话作废），旧密钥/鉴权已不存在。
         // 主动重建（重握手+重鉴权+onReady 恢复 watch），别等下一次请求被踢才恢复。
         this.daemonWasOffline = false;
-        if (document.visibilityState === "visible") {
+        if (document.visibilityState === "visible" && navigator.onLine !== false) {
           this.#rebuild();
         } else {
           this.needsReauth = true; // 后台不折腾，回前台由 ensureAlive 重建
@@ -2728,11 +2837,12 @@ class Session {
         }
         return;
       }
-      if (frame.online && this.awaitingAuth && this.reconnectTimer) {
+      if (frame.online && this.awaitingAuth && this.reconnectTimer && document.visibilityState === "visible") {
         // 正卡在"电脑离线"的鉴权退避里而电脑刚上线：立刻重试，不等满退避
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
         this.#openAndAuth().catch(() => this.#onClose());
+        return;
       }
       if (frame.online === false) this.daemonWasOffline = true;
       const daemon = (this.awaitingAuth && frame.online) ? null : frame.online;
@@ -2766,6 +2876,7 @@ class Session {
     if (env.s !== undefined) this.recvSeq = env.s;
     // z:1 = daemon 压缩过：解密后先 inflate（deflate-raw）再解析
     const bytes = env.z ? await inflateRaw(new Uint8Array(plain)) : new Uint8Array(plain);
+    if (this.connEpoch !== epoch) return;
     const msg = JSON.parse(new TextDecoder().decode(bytes));
     if (msg.id !== undefined && this.pendingRequests.has(msg.id)) {
       const { resolve, reject } = this.pendingRequests.get(msg.id);
@@ -2787,13 +2898,13 @@ class Session {
     const epoch = this.connEpoch;
     const task = this.sendChain.then(() => {
       if (this.connEpoch !== epoch) throw new Error(t("err.disconnected"));
-      return this.#sendNow(payload);
+      return this.#sendNow(payload, epoch);
     });
     this.sendChain = task.catch(() => {});
     return task;
   }
 
-  async #sendNow(payload) {
+  async #sendNow(payload, epoch) {
     // 先验连接可写，再消费任何一次性状态：链上滞留的废帧若先把 firstFrame 吃掉，
     // 真正的 auth 就发不出握手字段，daemon 直接断开
     if (this.ws?.readyState !== WebSocket.OPEN) throw new Error(t("err.disconnected"));
@@ -2806,6 +2917,7 @@ class Session {
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const cipher = await crypto.subtle.encrypt(
       { name: "AES-GCM", iv, additionalData: aadC2d }, this.key, enc.encode(JSON.stringify(payload)));
+    if (this.connEpoch !== epoch || this.ws?.readyState !== WebSocket.OPEN) throw new Error(t("err.disconnected"));
     const envelope = { n: b64.to(iv), c: b64.to(cipher) };
     if (s !== undefined) envelope.s = s;
     if (this.firstFrame) {
@@ -4405,6 +4517,10 @@ function renderDiag() {
   if (!app.isViewer && app.session && !app.session.info.viewer) {
     box.appendChild(diagInfoRow(t("diag.direct"), t("diag.direct_off")));
   }
+  const recent = app.session?.recent || [];
+  const history = diagInfoRow(t("diag.retry"), recent.map(({now,key}) => now + "  " + t(key)).join("\n") || t("diag.waiting"));
+  history.lastChild.style.whiteSpace = "pre-line";
+  box.appendChild(history);
 }
 
 function openDiag() {
@@ -8721,7 +8837,7 @@ async function switchDaemon(id) {
   if (!info || info.id === app.session?.info.id) return;
   setActiveDaemon(id);
   // 拆掉当前连接与视图（直连通道一并收尾，否则旧电脑的 DataChannel 会残留）
-  if (app.session) { app.session.closedByUser = true; app.session.closeRtc(); app.session.ws?.close(); }
+  app.session?.close();
   Object.assign(net, { link: "connecting", daemon: null, engine: null, lastSeen: null, direct: false });
   updateStatusPill();
   app.view = "list"; app.currentId = null;
@@ -8754,9 +8870,7 @@ function showViewerEnded(reason) {
   // 真终态：停掉连接层。被踢/403 路径 session 已 dead，但 watch 失败（会话
   // 404/超时）时连接还活着，不关掉就会无限重连、反复触发本函数
   if (app.session) {
-    app.session.closedByUser = true;
-    app.session.closeRtc(); // 观众本不升级直连，此处是防御性收尾
-    try { app.session.ws?.close(); } catch {}
+    app.session.close();
   }
   // 打开已撤销/过期链接时鉴权失败发生在进会话视图之前（view 还是 list，
   // 显示「正在打开围观…」）：把壳切到会话区，终态卡与获客入口才看得见
@@ -8832,7 +8946,12 @@ function startSession(info) {
     hydrateAgentSnapshot(info.id); // 先渲染上次可用 agent（秒出切换器），联上后 agents.list 覆盖
     hydrateBoardSnapshot(info.id); // 先渲染上次快照（秒开），联上后 refreshList 全量覆盖
   }
+  const retryRelay = () => { if (app.session === session) session.ensureAlive(); };
   session.onStatus = (patch) => {
+    if (app.session !== session) return;
+    if (patch.link === "ok" || navigator.onLine === false) {
+      if ($("banner").onclick === retryRelay) showBanner("");
+    }
     Object.assign(net, patch);
     updateStatusPill();
     // 终端页断线态：保留画面、亮"正在恢复"（重连成功由 onReady 的 attach 解除）
@@ -8842,8 +8961,10 @@ function startSession(info) {
     }
   };
   session.onNotify = handleNotify;
-  session.onRelayRetry = error => {
-    if (app.session === session) showBanner(t("banner.retry_relay", error.message), () => session.ensureAlive());
+  session.onRelayRetry = (error, reason) => {
+    if (app.session !== session) return;
+    const tip = session.reconnectAttempt >= 3 && reason !== "err.keytimeout";
+    showBanner(tip ? t("diag.retry_tip") : t("banner.retry_relay", error.message), retryRelay);
   };
   // 观众的 403 不是"设备被移除"：进入"围观已结束"终态，不动 czr-daemons
   session.onAuthFail = (err) => {
@@ -10448,6 +10569,7 @@ async function main() {
       if (backgroundWatchTimer) clearTimeout(backgroundWatchTimer);
       backgroundWatchTimer = null;
       app.session?.ensureAlive();
+      if (!net.direct && (app.session?.connecting || net.link !== "ok" || net.daemon !== true)) return;
       resumeCurrentWatch().catch(() => {});
       // 后台期间 active 复核定时器不打（见 scheduleActiveRecheck）：回前台补一次列表刷新，
       // 让"桌面活动/运行中"徽标立即对齐现状，而不是等下一个 board.changed
@@ -10470,8 +10592,17 @@ async function main() {
   });
   // 蜂窝↔WiFi 切换、飞行模式恢复：不等退避计时，马上验活/重连。
   // 后台收到 online 不动作（保持零后台活动），回前台由 visibilitychange 补上
-  window.addEventListener("online", () => {
+  window.addEventListener("offline", () => app.session?.offline());
+  const checkRelay = () => {
     if (document.visibilityState === "visible") app.session?.ensureAlive();
+  };
+  window.addEventListener("online", checkRelay);
+  window.addEventListener("pageshow", event => { if (event.persisted) checkRelay(); });
+  // Android may switch Wi-Fi/cellular without an offline/online event.
+  let networkTimer;
+  navigator.connection?.addEventListener?.("change", () => {
+    clearTimeout(networkTimer);
+    networkTimer = setTimeout(checkRelay, 500);
   });
   // 注册 Service Worker（PWA 离线壳）
   if ("serviceWorker" in navigator) {
