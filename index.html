@@ -406,6 +406,10 @@ try {
   /* —— 列表页：状态看板 —— */
   #headline { font-size: 21px; font-weight: 700; line-height: 1.4; margin: 6px 2px 16px; }
   #headline.warn { color: var(--warn); }
+  body.stale #headline, body.stale .rowsub .st.run, body.stale .rowsub .st.act,
+  body.stale .dot.run, body.stale .dot.act { display:none; }
+  body.stale.paired #list:not(.hidden)::before { content:attr(data-stale); display:block;
+    font-size:13px; color:var(--warn); padding:8px 2px; }
   #headline .sub { display: block; font-size: 14px; font-weight: 400; color: var(--dim); margin-top: 2px; }
   .secthead { font-size: 12.5px; color: var(--dim); margin: 18px 2px 8px; letter-spacing: 1px; }
   .row { display: flex; align-items: center; gap: 12px; padding: 13px 14px; margin-bottom: 8px;
@@ -1440,14 +1444,24 @@ const I18N = {
     "status.verifyingpc": "正在验证电脑连接…",
     "banner.retry_relay": "{0}。正在自动重试，点此立即重试",
     "status.pcoffline": "中继已连，等待电脑响应…",
-    "diag.retry": "最近连接记录 · v5",
+    "diag.retry": "最近连接记录 · v6",
     "diag.slow": "首次连接较慢，已补试",
     "diag.recovered": "已通过电脑验证",
     "diag.lost": "中继连接中断",
     "diag.stale": "中继心跳超时",
+    "diag.pc_timeout": "中继在线，电脑未回应",
     "diag.network": "手机网络中断",
     "diag.auth": "电脑验证暂未响应",
-    "diag.retry_tip": "手机多次连不上中继。试试切换 Wi-Fi 和移动数据，点此立即重试",
+    "diag.retry_tip": "手机无法连接中继。请检查当前应用能否经手机代理访问 relay.wokey.ai，点此重试",
+    "delivery.stale": "当前显示上次同步的列表，任务状态待确认",
+    "delivery.sending": "正在确认电脑收件…",
+    "delivery.retry": "等待重连核对，请勿重复发送",
+    "delivery.recorded": "已在 Codex 对话中确认",
+    "delivery.accepted": "桌面已受理，尚未确认写入。任务可能仍在运行，请勿重复发送",
+    "delivery.unknown": "送达情况未知，请先核对对话，避免重复发送",
+    "delivery.rejected": "未提交到 Codex，文字已保留",
+    "delivery.busy": "上一条还在确认，输入已保留",
+    "delivery.text": "当前电脑仅接收文字，请移除附件后发送",
     "status.codexrestart": "ChatGPT 重启中",
     "status.connected": "已连接",
     "input.offline": "连接恢复后可发送",
@@ -1850,14 +1864,24 @@ const I18N = {
     "status.verifyingpc": "Verifying computer connection…",
     "banner.retry_relay": "{0}. Retrying automatically. Tap to retry now.",
     "status.pcoffline": "Relay connected, waiting for computer…",
-    "diag.retry": "Recent connections · v5",
+    "diag.retry": "Recent connections · v6",
     "diag.slow": "Slow first connection, trying again",
     "diag.recovered": "Computer authenticated",
     "diag.lost": "Relay disconnected",
     "diag.stale": "Relay heartbeat timed out",
+    "diag.pc_timeout": "Relay online, computer did not respond",
     "diag.network": "Phone offline",
     "diag.auth": "Computer authentication did not respond",
-    "diag.retry_tip": "Cannot reach relay. Try switching between Wi-Fi and mobile data. Tap to retry now.",
+    "diag.retry_tip": "Check that this app can reach relay.wokey.ai through your phone’s proxy. Tap to retry.",
+    "delivery.stale": "Last synced list. Task status is unconfirmed.",
+    "delivery.sending": "Confirming receipt…",
+    "delivery.retry": "Waiting for reconnection. Please do not resend.",
+    "delivery.recorded": "Confirmed in Codex history",
+    "delivery.accepted": "Desktop accepted the request. Awaiting confirmation in history.",
+    "delivery.unknown": "Delivery uncertain. Check the conversation before resending.",
+    "delivery.rejected": "Not submitted. Text retained.",
+    "delivery.busy": "Previous message still pending. Your text has been kept.",
+    "delivery.text": "This computer accepts text only. Remove attachments before sending.",
     "status.codexrestart": "ChatGPT restarting",
     "status.connected": "Connected",
     "input.offline": "Computer offline — you can send once it's back",
@@ -2755,7 +2779,24 @@ class Session {
     this.pingTimer = setInterval(() => {
       if (this.ws?.readyState !== WebSocket.OPEN) { this.#rebuild(); return; }
       this.#sendHb();
+      this.#probeComputer();
     }, RELAY_PING_MS);
+  }
+
+  // A relay heartbeat alone cannot confirm that the other end is reachable.
+  #probeComputer() {
+    if (!this.serverCaps?.delivery || this.awaitingAuth || this.connecting ||
+        this.probing || this.info.viewer || document.visibilityState !== "visible") return;
+    const ws = this.ws, epoch = this.connEpoch;
+    if (ws?.readyState !== WebSocket.OPEN) return;
+    const seq = this.recvSeq;
+    this.probing = true;
+    this.relayRequest("agents.list", {}, 8500).catch(() => {
+      if (this.connEpoch !== epoch || this.ws !== ws || this.recvSeq !== seq ||
+          this.closedByUser || this.dead || document.visibilityState !== "visible") return;
+      this.#record("diag.pc_timeout");
+      this.#rebuild();
+    }).finally(() => { this.probing = false; });
   }
 
   stopPing() {
@@ -2817,6 +2858,12 @@ class Session {
   }
 
   // 回到前台/网络恢复时调用：断了立即重连；看似 OPEN 也要验活（iOS 僵尸 socket）
+  retryNow() {
+    if (this.closedByUser || this.dead || navigator.onLine === false) return;
+    if (this.dial) { this.#rebuild(); return; }
+    this.ensureAlive();
+  }
+
   ensureAlive() {
     if (this.closedByUser || this.dead || this.connecting || navigator.onLine === false) return;
     // 直连通道随前台一并验活/重试：iOS 后台冻结后 DataChannel 常已死而不自知
@@ -2840,6 +2887,7 @@ class Session {
     }
     if (this.ws?.readyState === WebSocket.OPEN) {
       if (!this.verifyTimer) this.startPing();
+      this.#probeComputer();
       return;
     }
     // A network switch can leave the previous socket CLOSING for many seconds.
@@ -2990,6 +3038,38 @@ class Session {
       this.stopWatchRenewal();
     }
     return result;
+  }
+
+  // Only retry the exact same text submission with a server that advertises
+  // durable deduplication. Never auto-submit stale offline drafts or new chats.
+  async deliverText(sessionId, text, onRetry, stillHere) {
+    const deliveryId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      b => b.toString(16).padStart(2, "0")).join("");
+    const deadline = Date.now() + 30000;
+    const ready = () => this.serverCaps?.delivery === 1 && !this.dead && !this.closedByUser &&
+      !this.awaitingAuth && !this.daemonWasOffline && !this.needsReauth &&
+      this.ws?.readyState === WebSocket.OPEN;
+    if (!ready()) return "rejected";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) {
+        if (!stillHere() || this.dead || this.closedByUser || Date.now() >= deadline) break;
+        onRetry();
+        this.ensureAlive();
+        while (!ready() && !this.dead && !this.closedByUser && stillHere() && Date.now() < deadline)
+          await new Promise(resolve => setTimeout(resolve, 250));
+        if (!ready() || !stillHere() || Date.now() >= deadline || document.visibilityState !== "visible") break;
+      }
+      try {
+        const res = await this.relayRequest("session.send", {
+          agent: "codex", sessionId, text, deliveryId,
+        }, attempt ? 55000 : 12000);
+        if (res?.deliveryId !== deliveryId) return "unknown";
+        return ["accepted","recorded","rejected"].includes(res.delivery) ? res.delivery : "unknown";
+      } catch (err) {
+        if (err.code) return attempt ? "unknown" : "rejected";
+      }
+    }
+    return "unknown";
   }
 
   #armWatchRenewal(wt, refreshExpiry = true) {
@@ -4392,7 +4472,9 @@ function updateStatusPill() {
   }
   // 离线时禁用发送并在占位符里说明，而不是发送后才报错。直连就绪即在线。
   const offline = !net.direct && (net.link !== "ok" || net.daemon !== true);
-  $("send").disabled = offline;
+  document.body.classList.toggle("stale",offline);
+  $("list").dataset.stale = t("delivery.stale");
+  updateSendState();
   $("input").placeholder = offline ? t("input.offline") : inputPh();
   if ($("diagsheet").classList.contains("open")) renderDiag();
 }
@@ -4921,12 +5003,13 @@ function renderQuickCommandBar() {
 async function sendQuickCommand(text) {
   const command = String(text || "").trim();
   if (!command || app.isViewer || app.view !== "session" || !app.currentId) return;
-  if (net.link !== "ok" || net.daemon === false) {
+  if (!canDeliverNow()) {
     showBanner(t("banner.offline_send"));
     return;
   }
   // 不借 input/sendMessage：用户正在编辑的草稿和附件必须原样保留。
-  if (app.running && app.driver === "daemon") enqueue(command, []);
+  if (useDesktopDelivery()) await dispatch(command, []);
+  else if (app.running && app.driver === "daemon") enqueue(command, []);
   else await dispatch(command, []);
 }
 
@@ -6482,15 +6565,26 @@ function hideSuggest() {
   $("suggest").classList.remove("open");
 }
 
+const inFlightText = new Set();
+function useDesktopDelivery() {
+  return app.agent === "codex" && !app.isViewer && !isDraftSession() &&
+    app.session?.serverCaps?.delivery === 1;
+}
+function canDeliverNow() {
+  return (net.direct && !useDesktopDelivery()) ||
+    (net.link === "ok" && net.daemon === true && !app.session?.awaitingAuth);
+}
 async function sendMessage() {
   const input = $("input");
   const text = input.value.trim();
   const atts = app.attachments.slice();
   if ((!text && !atts.length) || !app.currentId) return;
-  if (net.link !== "ok" || net.daemon === false) {
+  if (!canDeliverNow()) {
     showBanner(t("banner.offline_send"));
     return;
   }
+  if (useDesktopDelivery() && inFlightText.has(app.currentId)) { showToast(t("delivery.busy")); return; }
+  if (app.session?.serverCaps?.delivery && atts.length) { showBanner(t("delivery.text")); return; }
   input.value = "";
   app.attachments = [];
   renderAttachments();
@@ -6498,7 +6592,7 @@ async function sendMessage() {
   updateSendState();
   hideSuggest();
   // daemon 驱动运行中：进本地队列，本轮结束后自动发出（点气泡可撤回）
-  if (app.running && app.driver === "daemon") {
+  if (!useDesktopDelivery() && app.running && app.driver === "daemon") {
     enqueue(text, atts);
     return;
   }
@@ -6508,7 +6602,41 @@ async function sendMessage() {
 async function dispatch(text, atts) {
   const originId = app.currentId;
   const originDraft = isDraftSession() ? { ...app.draft } : null;
-  const stillOnOrigin = () => app.view === "session" && app.currentId === originId;
+  const owner = app.session;
+  const stillOnOrigin = () => app.session === owner && app.view === "session" && app.currentId === originId;
+  if (useDesktopDelivery() && !atts.length) {
+    if (inFlightText.has(originId)) { showToast(t("delivery.busy")); return; }
+    const echo = addEcho(text);
+    inFlightText.add(originId);
+    setEchoNote(echo, t("delivery.sending"));
+    let outcome = "unknown";
+    try {
+      outcome = await owner.deliverText(originId, text,
+        () => setEchoNote(echo, t("delivery.retry")), stillOnOrigin);
+    } catch {} finally { inFlightText.delete(originId); }
+    if (!stillOnOrigin()) {
+      if (owner === app.session && outcome === "rejected")
+        app.drafts.set(originId, [app.drafts.get(originId), text].filter(Boolean).join("\n"));
+      if (owner === app.session && outcome !== "recorded") showToast(t("delivery."+outcome), 6000);
+      return;
+    }
+    echo.classList.remove("pending");
+    setEchoNote(echo, t("delivery."+outcome));
+    if (outcome === "rejected") {
+      dropEcho(echo);
+      const input = $("input");
+      input.value = [text,input.value].filter(Boolean).join("\n");
+      autoGrow();
+      updateSendState();
+    }
+    showToast(t("delivery."+outcome), outcome === "recorded" ? 2000 : 6500);
+    if (app.pendingWatch && (outcome === "recorded" || outcome === "accepted")) {
+      app.pendingWatch = false;
+      try { await watchCurrentSession(owner); }
+      catch (err) { if (stillOnOrigin() && err.code !== 409) showBanner(t("banner.attach_fail",err.message)); }
+    }
+    return;
+  }
   const echo = addEcho(text, atts);
   setRunning(true);
   try {
@@ -6623,7 +6751,7 @@ function renderAttachments() {
 
 function updateSendState() {
   const empty = !$("input").value.trim() && !app.attachments.length;
-  $("send").disabled = empty;
+  $("send").disabled = empty || !canDeliverNow();
   // 运行中只留一个按钮位：没内容时是停止 ■，写了要追加的内容 ↑ 才出现（单槽位，不摆两个按钮）
   const stoppable = app.running && app.driver === "daemon";
   $("send").style.display = stoppable && empty ? "none" : "";
@@ -8991,7 +9119,7 @@ function startSession(info) {
     hydrateAgentSnapshot(info.id); // 先渲染上次可用 agent（秒出切换器），联上后 agents.list 覆盖
     hydrateBoardSnapshot(info.id); // 先渲染上次快照（秒开），联上后 refreshList 全量覆盖
   }
-  const retryRelay = () => { if (app.session === session) session.ensureAlive(); };
+  const retryRelay = () => { if (app.session === session) session.retryNow(); };
   session.onStatus = (patch) => {
     if (app.session !== session) return;
     if (patch.link === "ok" || navigator.onLine === false) {
